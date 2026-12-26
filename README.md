@@ -1,28 +1,18 @@
 # AI Cartoon Studio PRO
 
-A Streamlit creative workspace for cartoon image generation, character prompt design, story planning, and a session gallery.
-
-## Features
-- Professional dark studio interface
-- Cloudflare Workers AI image generation with FLUX.1 Schnell
-- Character prompt builder
-- Scene/storyboard planning
-- Downloadable generated images
-- Streamlit Secrets support for credentials
+A Streamlit app for AI cartoon image generation using Cloudflare Workers AI (FLUX Schnell), plus character profiles, storyboard prompts, and a session gallery.
 
 ## Deploy
-1. Push `app.py` and `requirements.txt` to your GitHub repository.
-2. Deploy the repository with Streamlit Community Cloud.
-3. In Streamlit app Settings → Secrets, add:
+1. Upload `app.py`, `requirements.txt`, and `README.md` to the root of your GitHub repository.
+2. In Streamlit Community Cloud, reboot/redeploy the app.
+3. Open App settings → Secrets and add:
 
 ```toml
 CLOUDFLARE_ACCOUNT_ID = "your_account_id"
 CLOUDFLARE_API_TOKEN = "your_api_token"
 ```
 
-Never commit secrets to GitHub.
+Never commit API tokens to GitHub.
 
-## Notes
-- Image generation requires a Cloudflare Workers AI account and valid API token.
-- Cloudflare usage may be subject to plan limits and charges. Check your account's current pricing and usage.
-- This version prepares storyboards but does not render video files.
+## Current scope
+This version generates still images and creates planning prompts. It does not render finished videos. Cloudflare model access, quotas, and pricing depend on your Cloudflare account.
