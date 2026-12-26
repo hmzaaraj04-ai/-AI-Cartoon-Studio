@@ -1,303 +1,206 @@
-import base64
-import io
-import json
-import requests
-import streamlit as st
-from PIL import Image
+import base64, io, os, subprocess, tempfile
+import requests, streamlit as st
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+import imageio_ffmpeg
+from gtts import gTTS
 
-st.set_page_config(page_title="AI Cartoon Studio PRO", page_icon="🎬", layout="wide")
-
-# ---------- Theme ----------
+st.set_page_config(page_title="AI Cartoon Studio PRO",page_icon="🎬",layout="wide")
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-html, body, [class*="css"] {font-family: Inter, sans-serif;}
-.stApp {background: radial-gradient(circle at 15% 0%, #202d52 0, #0b1020 38%, #090d18 100%); color:#f5f7ff;}
-[data-testid="stSidebar"] {background:linear-gradient(180deg,#111a30,#0b1020); border-right:1px solid #263653;}
-.block-container {max-width:1240px; padding-top:2rem; padding-bottom:3rem;}
-.hero {padding:28px 30px; border:1px solid #33476b; border-radius:22px; background:linear-gradient(120deg,rgba(40,66,112,.88),rgba(48,31,83,.82)); margin-bottom:22px; box-shadow:0 14px 45px #0004;}
-.hero h1 {font-size:2.15rem; font-weight:800; color:white; margin:0;}
-.hero p {color:#cbd7f1; font-size:1rem; margin:.45rem 0 0;}
-.panel {padding:18px 20px; border:1px solid #293957; border-radius:16px; background:rgba(18,28,49,.72); margin:10px 0;}
-.smallmuted {color:#aab9d5; font-size:.9rem;}
-div.stButton > button, div.stDownloadButton > button {border-radius:11px; font-weight:700; min-height:2.7rem;}
-.stTextArea textarea, .stTextInput input {border-radius:10px;}
-div[data-testid="stMetric"] {background:rgba(23,37,65,.8); padding:14px; border:1px solid #2d4164; border-radius:14px;}
+.stApp{background:radial-gradient(circle at 15% 0%,#202d52 0,#0b1020 42%,#090d18 100%);color:#f5f7ff}
+[data-testid="stSidebar"]{background:linear-gradient(180deg,#111a30,#0b1020);border-right:1px solid #263653}
+.block-container{max-width:1250px;padding-top:2rem}
+.hero{padding:26px 30px;border:1px solid #33476b;border-radius:22px;background:linear-gradient(120deg,#284270,#302052);margin-bottom:22px}
+.hero h1{color:white;margin:0;font-size:2rem}.hero p{color:#d0daf0;margin:.4rem 0 0}
+div.stButton>button,div.stDownloadButton>button{border-radius:11px;font-weight:700;min-height:2.6rem}
 </style>
-""", unsafe_allow_html=True)
+""",unsafe_allow_html=True)
 
-# ---------- Session state ----------
-defaults = {
-    "gallery": [],
-    "generated_image": None,
-    "character_prompt": "",
-    "storyboard": [],
-    "last_prompt": "",
-    "api_status": "",
-}
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-# ---------- Helpers ----------
-def header(title, subtitle):
-    st.markdown(f'<div class="hero"><h1>{title}</h1><p>{subtitle}</p></div>', unsafe_allow_html=True)
-
-def cloudflare_credentials():
-    account = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
-    token = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
-    return account, token
-
-def call_cloudflare(prompt):
-    account, token = cloudflare_credentials()
-    if not account or not token:
-        raise RuntimeError("API credentials are missing. Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in Streamlit → App settings → Secrets.")
-    model = "@cf/black-forest-labs/flux-1-schnell"
-    endpoint = f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}"
-    response = requests.post(
-        endpoint,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        json={"prompt": prompt},
-        timeout=180,
-    )
-    try:
-        payload = response.json()
-    except Exception:
-        payload = {"error": response.text}
-    if not response.ok or payload.get("success") is False:
-        raise RuntimeError(f"Cloudflare API returned HTTP {response.status_code}: {payload}")
-    result = payload.get("result", {})
-    encoded = result.get("image") if isinstance(result, dict) else None
-    if not encoded:
-        raise RuntimeError(f"The API response did not contain an image: {payload}")
+def header(t,s): st.markdown(f'<div class="hero"><h1>{t}</h1><p>{s}</p></div>',unsafe_allow_html=True)
+def creds(): return st.secrets.get("CLOUDFLARE_ACCOUNT_ID",""),st.secrets.get("CLOUDFLARE_API_TOKEN","")
+def gen_image(prompt):
+    aid,token=creds()
+    if not aid or not token: raise RuntimeError("Cloudflare credentials missing in Streamlit Secrets.")
+    url=f"https://api.cloudflare.com/client/v4/accounts/{aid}/ai/run/@cf/black-forest-labs/flux-1-schnell"
+    r=requests.post(url,headers={"Authorization":f"Bearer {token}","Content-Type":"application/json"},json={"prompt":prompt},timeout=180)
+    try: data=r.json()
+    except Exception: data={"error":r.text}
+    if not r.ok or data.get("success") is False: raise RuntimeError(f"Cloudflare API error {r.status_code}: {data}")
+    encoded=data.get("result",{}).get("image")
+    if not encoded: raise RuntimeError(f"No image returned: {data}")
     return Image.open(io.BytesIO(base64.b64decode(encoded))).convert("RGB")
+def png_bytes(im):
+    b=io.BytesIO(); im.save(b,format="PNG"); return b.getvalue()
+def font(size):
+    p="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try: return ImageFont.truetype(p,size)
+    except: return ImageFont.load_default()
 
-def make_prompt(description, style, ratio, mood, lighting, quality, character):
-    parts = [description.strip(), f"Visual style: {style}", f"Composition: {ratio}",
-             f"Mood: {mood}", f"Lighting: {lighting}", quality]
-    if character.strip():
-        parts.append(f"Character consistency reference: {character.strip()}")
-    return ". ".join(p for p in parts if p)
+def render_video(images,captions,narration,lang,music_bytes,seconds):
+    W,H,FPS=720,1280,20
+    ff=imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as td:
+        silent=os.path.join(td,"silent.mp4")
+        cmd=[ff,"-y","-f","rawvideo","-vcodec","rawvideo","-pix_fmt","rgb24","-s",f"{W}x{H}","-r",str(FPS),"-i","-","-an","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p",silent]
+        p=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        for idx,im in enumerate(images):
+            fitted=ImageOps.fit(im.convert("RGB"),(W,H),method=Image.Resampling.LANCZOS)
+            for n in range(seconds*FPS):
+                z=1+0.08*n/max(1,seconds*FPS-1)
+                nw,nh=int(W*z),int(H*z)
+                big=fitted.resize((nw,nh),Image.Resampling.LANCZOS)
+                x,y=(nw-W)//2,(nh-H)//2
+                frame=big.crop((x,y,x+W,y+H))
+                if idx and n<10:
+                    prev=ImageOps.fit(images[idx-1].convert("RGB"),(W,H),method=Image.Resampling.LANCZOS)
+                    frame=Image.blend(prev,frame,n/10)
+                cap=(captions[idx] or "").strip()
+                if cap:
+                    d=ImageDraw.Draw(frame,"RGBA"); ft=font(32)
+                    # simple word wrapping for Latin text; Arabic may render according to installed font support
+                    words=cap.split(); lines=[]; line=""
+                    for word in words:
+                        test=(line+" "+word).strip()
+                        if d.textbbox((0,0),test,font=ft)[2] < W-70: line=test
+                        else:
+                            if line: lines.append(line)
+                            line=word
+                    if line: lines.append(line)
+                    lines=lines[:3]; bh=58*len(lines)+24; top=H-bh-70
+                    d.rounded_rectangle((28,top,W-28,top+bh),radius=18,fill=(5,10,22,195))
+                    for j,line in enumerate(lines):
+                        bb=d.textbbox((0,0),line,font=ft); tw=bb[2]-bb[0]
+                        d.text(((W-tw)//2,top+10+j*58),line,font=ft,fill="white")
+                p.stdin.write(frame.tobytes())
+        p.stdin.close(); _,err=p.communicate()
+        if p.returncode: raise RuntimeError(err.decode("utf-8","ignore")[-1500:])
+        audio=None
+        if narration.strip():
+            audio=os.path.join(td,"voice.mp3"); gTTS(text=narration,lang=lang).save(audio)
+        if music_bytes:
+            mp=os.path.join(td,"music.mp3")
+            with open(mp,"wb") as f:f.write(music_bytes)
+        final=os.path.join(td,"final.mp4")
+        if audio and music_bytes:
+            args=["-i",silent,"-i",audio,"-stream_loop","-1","-i",mp,"-filter_complex","[1:a]volume=1.0[v];[2:a]volume=0.12[m];[v][m]amix=inputs=2:duration=first[a]","-map","0:v","-map","[a]","-c:v","copy","-c:a","aac","-shortest",final]
+        elif audio:
+            args=["-i",silent,"-i",audio,"-map","0:v","-map","1:a","-c:v","copy","-c:a","aac","-shortest",final]
+        elif music_bytes:
+            args=["-i",silent,"-stream_loop","-1","-i",mp,"-map","0:v","-map","1:a","-c:v","copy","-c:a","aac","-shortest",final]
+        else:
+            with open(silent,"rb") as f:return f.read()
+        subprocess.run([ff,"-y"]+args,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        with open(final,"rb") as f:return f.read()
 
-def image_bytes(img):
-    buffer = io.BytesIO()
-    img.save(buffer, format="PNG")
-    return buffer.getvalue()
+for k,v in {"gallery":[],"scenes":[],"character":"","video":None}.items():
+    if k not in st.session_state: st.session_state[k]=v
 
-# ---------- Sidebar ----------
-st.sidebar.markdown("# 🎬 AI Cartoon Studio")
-st.sidebar.caption("Your creative cartoon workspace")
-pages = ["Dashboard", "Image Generator", "Character Lab", "Storyboard", "My Gallery", "Settings"]
-page = st.sidebar.radio("WORKSPACE", pages, label_visibility="visible")
-st.sidebar.divider()
-st.sidebar.markdown("**Engine**")
+st.sidebar.title("🎬 AI Cartoon Studio PRO")
+page=st.sidebar.radio("WORKSPACE",["Dashboard","Video Studio","Image Generator","Character Lab","Storyboard","My Gallery","Settings"])
 st.sidebar.caption("Cloudflare Workers AI · FLUX Schnell")
-st.sidebar.caption("Images are generated when API access is configured.")
 
-# ---------- Dashboard ----------
-if page == "Dashboard":
-    header("Create. Imagine. Animate.", "A professional workspace for planning cartoon characters, scenes and AI-generated artwork.")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Saved images", len(st.session_state.gallery))
-    c2.metric("Storyboard scenes", len(st.session_state.storyboard))
-    c3.metric("Generator", "FLUX Schnell")
-    st.markdown("### Your creative tools")
-    cards = [
-        ("🖼️ Image Generator", "Write a prompt, choose the visual settings and generate artwork."),
-        ("🧑‍🎨 Character Lab", "Build a character description to reuse across scenes."),
-        ("🎞️ Storyboard", "Break a story into scenes and prepare prompts."),
-        ("🗂️ My Gallery", "Review and download images from this session."),
-    ]
-    cols = st.columns(2)
-    for i, (name, desc) in enumerate(cards):
-        with cols[i % 2]:
-            st.markdown(f'<div class="panel"><h3>{name}</h3><div class="smallmuted">{desc}</div></div>', unsafe_allow_html=True)
-    st.info("Start with Character Lab if you want the same character to appear consistently in several images.")
-    if st.button("Open Image Generator", type="primary"):
-        st.session_state["nav_to_generator"] = True
-        st.rerun()
+if page=="Dashboard":
+    header("Create. Imagine. Tell stories.","Your cartoon creation workspace.")
+    a,b,c=st.columns(3);a.metric("Saved images",len(st.session_state.gallery));b.metric("Video scenes",len(st.session_state.scenes));c.metric("Export format","MP4")
+    st.info("Video Studio now builds a vertical MP4 from generated scene images, with camera movement, captions, optional narration and music.")
+    st.warning("This first version animates still images with camera movement and transitions; it does not yet create full AI character-body animation.")
 
-# ---------- Image Generator ----------
-elif page == "Image Generator":
-    header("AI Image Generator", "Describe your idea and customize the look before creating your image.")
-    left, right = st.columns([1.15, .85], gap="large")
-    with left:
-        st.markdown("### 1 · Your idea")
-        description = st.text_area(
-            "Image description",
-            placeholder="Example: A young explorer with a red backpack standing in a magical forest, smiling, surrounded by glowing fireflies...",
-            height=150,
-            help="Mention the subject, action, environment and important details.",
-        )
-        template = st.selectbox("Quick prompt ideas", [
-            "Custom prompt", "Funny animal character", "Magical fantasy scene",
-            "Historical storytelling scene", "Educational cartoon scene", "YouTube Shorts thumbnail"
-        ])
-        if template != "Custom prompt":
-            examples = {
-                "Funny animal character": "A funny expressive little fox wearing a blue jacket, standing in a colorful village.",
-                "Magical fantasy scene": "A young adventurer discovering a glowing ancient castle in an enchanted forest.",
-                "Historical storytelling scene": "A cinematic cartoon illustration of an ancient market with merchants and colorful fabrics.",
-                "Educational cartoon scene": "A friendly cartoon teacher explaining the solar system to children in a bright classroom.",
-                "YouTube Shorts thumbnail": "A dramatic expressive cartoon character reacting with surprise, bold clear composition and vivid background."
-            }
-            if st.button("Use selected idea"):
-                st.session_state["prompt_prefill"] = examples[template]
-                st.rerun()
-        if st.session_state.get("prompt_prefill") and not description:
-            description = st.session_state["prompt_prefill"]
-            st.caption("Suggested prompt loaded. You can edit it above.")
-
-        st.markdown("### 2 · Visual settings")
-        style = st.selectbox("Art style", [
-            "Minimalist 2D cartoon", "Detailed 2D animation", "3D family animation",
-            "Anime illustration", "Comic book illustration", "Storybook illustration",
-            "Watercolor cartoon", "Flat vector cartoon"
-        ])
-        mood = st.selectbox("Mood", ["Joyful and playful", "Epic and adventurous", "Mysterious", "Peaceful", "Dramatic", "Funny"])
-        lighting = st.selectbox("Lighting", ["Soft cinematic lighting", "Bright daylight", "Golden hour", "Night glow", "Studio lighting"])
-        ratio = st.selectbox("Composition", ["Vertical 9:16 (Shorts / Reels)", "Square 1:1", "Landscape 16:9", "Portrait 4:5"])
-        character = st.text_area("Character consistency (optional)", value=st.session_state.character_prompt, height=90,
-                                 placeholder="Paste your saved character description here to keep its look consistent.")
-        extra = st.text_input("Extra details (optional)", placeholder="e.g. no text, clean background, expressive face")
-        if extra.strip():
-            description = (description + ". " + extra).strip()
-        create = st.button("✨ Generate Image", type="primary", use_container_width=True)
-    with right:
-        st.markdown("### 3 · Preview")
-        if st.session_state.generated_image is not None:
-            st.image(st.session_state.generated_image, use_container_width=True)
-            st.download_button("⬇️ Download PNG", image_bytes(st.session_state.generated_image),
-                               file_name="ai-cartoon.png", mime="image/png", use_container_width=True)
+elif page=="Video Studio":
+    header("🎞️ Video Studio","Build a short cartoon video from AI-generated scenes.")
+    story=st.text_area("Describe your story",placeholder="A young boy discovers a mysterious glowing door in the forest...",height=100)
+    count=st.slider("Number of scenes",2,6,3)
+    if st.button("Create scene plan",type="primary"):
+        if not story.strip(): st.warning("Write your story idea first.")
         else:
-            st.markdown('<div class="panel"><h3>🖼️ Your artwork will appear here</h3><p class="smallmuted">Write a description, choose your settings, then press Generate Image.</p></div>', unsafe_allow_html=True)
-        if st.session_state.last_prompt:
-            with st.expander("View last prompt"):
-                st.write(st.session_state.last_prompt)
+            st.session_state.scenes=[{"caption":f"Scene {i+1}","prompt":f"Professional vertical 2D cartoon illustration, scene {i+1} of {count}: {story}. Keep characters consistent, cinematic composition, detailed background, no text, vertical 9:16."} for i in range(count)]
+            st.session_state.video=None; st.success("Scene plan created.")
+    if st.session_state.scenes:
+        st.markdown("### Generate an image for every scene")
+        for i,s in enumerate(st.session_state.scenes):
+            with st.expander(s["caption"],expanded=(i==0)):
+                s["prompt"]=st.text_area("Scene image prompt",s["prompt"],key=f"vp{i}",height=90)
+                s["caption"]=st.text_input("Subtitle",s["caption"],key=f"vc{i}")
+                if st.button(f"Generate scene {i+1}",key=f"vg{i}"):
+                    with st.spinner("Generating scene..."):
+                        try:s["image"]=gen_image(s["prompt"]);st.success("Image ready.")
+                        except Exception as e:st.error(str(e))
+                if s.get("image"):st.image(s["image"],use_container_width=True)
+        ready=[s for s in st.session_state.scenes if s.get("image")]
+        st.caption(f"{len(ready)} / {len(st.session_state.scenes)} scene images ready.")
+        st.markdown("### Voice and music")
+        narration=st.text_area("Narration text (optional)",placeholder="Write what the narrator should say...",height=90)
+        language=st.selectbox("Narration language",["Arabic","French","English","Spanish"])
+        lang={"Arabic":"ar","French":"fr","English":"en","Spanish":"es"}[language]
+        music=st.file_uploader("Background music (optional MP3)",type=["mp3"])
+        seconds=st.slider("Seconds per scene",2,7,4)
+        if st.button("🎬 Create MP4 video",type="primary",use_container_width=True):
+            if len(ready)<2:st.warning("Generate at least two scene images first.")
+            else:
+                with st.spinner("Rendering video. Please wait..."):
+                    try:
+                        st.session_state.video=render_video([s["image"] for s in ready],[s.get("caption","") for s in ready],narration,lang,music.getvalue() if music else None,seconds)
+                        st.success("Your video is ready!")
+                    except Exception as e:st.error(f"Video creation failed: {e}")
+        if st.session_state.video:
+            st.video(st.session_state.video)
+            st.download_button("⬇️ Download MP4",st.session_state.video,"ai-cartoon-video.mp4","video/mp4",use_container_width=True)
 
-    if create:
-        if not description.strip():
-            st.warning("Please write an image description before generating.")
+elif page=="Image Generator":
+    header("AI Image Generator","Create individual cartoon images.")
+    prompt=st.text_area("Image description",placeholder="A cute cartoon boy in a magical forest...",height=130)
+    style=st.selectbox("Art style",["Minimalist 2D cartoon","Detailed 2D animation","3D family animation","Anime illustration","Comic book illustration"])
+    ratio=st.selectbox("Composition",["Vertical 9:16","Square 1:1","Landscape 16:9"])
+    if st.button("✨ Generate Image",type="primary"):
+        if not prompt.strip():st.warning("Write an image description first.")
         else:
-            final_prompt = make_prompt(description, style, ratio, mood, lighting,
-                                       "High quality, polished composition, coherent details.", character)
-            st.session_state.last_prompt = final_prompt
-            with st.spinner("Creating your image. This may take a little while..."):
+            with st.spinner("Generating image..."):
                 try:
-                    result = call_cloudflare(final_prompt)
-                    st.session_state.generated_image = result
-                    st.session_state.gallery.append(result.copy())
-                    st.success("Image generated successfully!")
-                    st.rerun()
-                except Exception as error:
-                    st.error(str(error))
+                    im=gen_image(f"{prompt}. Style: {style}. Composition: {ratio}. High quality, no text.")
+                    st.session_state.gallery.append(im);st.session_state.latest=im;st.success("Image ready.")
+                except Exception as e:st.error(str(e))
+    if st.session_state.get("latest"):
+        st.image(st.session_state.latest,use_container_width=True)
+        st.download_button("Download PNG",png_bytes(st.session_state.latest),"cartoon.png","image/png")
 
-# ---------- Character Lab ----------
-elif page == "Character Lab":
-    header("Character Lab", "Create a reusable character profile for consistent cartoon storytelling.")
-    with st.form("character_form"):
-        name = st.text_input("Character name", placeholder="e.g. Sami")
-        age = st.text_input("Age / type", placeholder="e.g. young adult, friendly robot, small fox")
-        face = st.text_area("Face and appearance", placeholder="Face shape, eyes, hair, skin/fur, distinguishing features...", height=90)
-        clothes = st.text_input("Clothing and accessories", placeholder="e.g. yellow hoodie, blue trousers, red backpack")
-        colors = st.text_input("Main colors", placeholder="e.g. yellow, navy blue and white")
-        personality = st.text_input("Personality", placeholder="e.g. curious, funny, brave")
-        character_submit = st.form_submit_button("✨ Build Character Profile", type="primary")
-    if character_submit:
-        if not face.strip():
-            st.warning("Add at least a short appearance description.")
+elif page=="Character Lab":
+    header("Character Lab","Create a reusable character description.")
+    name=st.text_input("Character name");appearance=st.text_area("Appearance",height=100,placeholder="Face, hair, clothes, colors...")
+    personality=st.text_input("Personality")
+    if st.button("Build character profile"):
+        if not appearance.strip():st.warning("Describe the character first.")
         else:
-            profile = (f"Original cartoon character named {name or 'Unnamed Character'}. Type/age: {age or 'not specified'}. "
-                       f"Appearance: {face}. Clothing and accessories: {clothes or 'not specified'}. "
-                       f"Color palette: {colors or 'harmonious colors'}. Personality: {personality or 'friendly'}. "
-                       "Maintain the exact same face, hairstyle, outfit, colors, body proportions and visual identity in every image.")
-            st.session_state.character_prompt = profile
-            st.success("Character profile created.")
-    if st.session_state.character_prompt:
-        st.markdown("### Saved character profile")
-        st.text_area("Copy or edit this profile", value=st.session_state.character_prompt, height=160, key="character_profile_display")
-        if st.button("Clear character profile"):
-            st.session_state.character_prompt = ""
-            st.rerun()
-        st.caption("The profile is kept for this browser session. Paste it into Image Generator's Character consistency field.")
+            st.session_state.character=f"Original cartoon character {name or 'unnamed'}. Appearance: {appearance}. Personality: {personality}. Keep the same face, clothes, proportions and identity in every scene."
+            st.success("Character profile saved for this session.")
+    if st.session_state.character:st.text_area("Character profile",st.session_state.character,height=120)
 
-# ---------- Storyboard ----------
-elif page == "Storyboard":
-    header("Storyboard Studio", "Turn a story idea into a sequence of visual scene prompts.")
-    story = st.text_area("Your story", placeholder="Write a short story or describe what happens...", height=130)
-    count = st.slider("Number of scenes", min_value=2, max_value=10, value=4)
-    protagonist = st.text_input("Main character (optional)", placeholder="e.g. Sami, a young explorer in a yellow hoodie")
-    if st.button("🧩 Build Storyboard", type="primary"):
-        if not story.strip():
-            st.warning("Write your story idea first.")
+elif page=="Storyboard":
+    header("Storyboard","Prepare scene prompts from a story.")
+    story=st.text_area("Story idea",height=120);n=st.slider("Scenes",2,8,4)
+    if st.button("Prepare storyboard"):
+        if not story.strip():st.warning("Write a story first.")
         else:
-            scenes = []
-            for i in range(count):
-                scenes.append({
-                    "title": f"Scene {i+1}",
-                    "prompt": f"Create scene {i+1} of {count} for this cartoon story: {story}. "
-                              f"Main character: {protagonist or 'the main character'}. "
-                              "Keep character design consistent. Show a clear action, expressive body language and a readable environment."
-                })
-            st.session_state.storyboard = scenes
-            st.success(f"{count} scene prompts prepared.")
-    if st.session_state.storyboard:
-        st.markdown("### Your scenes")
-        for idx, scene in enumerate(st.session_state.storyboard):
-            with st.expander(scene["title"], expanded=(idx == 0)):
-                st.write(scene["prompt"])
-                st.button("Send scene to Image Generator", key=f"scene_{idx}",
-                          on_click=lambda p=scene["prompt"]: st.session_state.update({"prompt_prefill": p}))
-        st.caption("Scene prompts are planning tools. Generate each image from Image Generator. This version does not render a finished video.")
+            st.session_state.scenes=[{"caption":f"Scene {i+1}","prompt":f"Scene {i+1}: {story}. Vertical 2D cartoon, consistent characters."} for i in range(n)]
+            st.success("Storyboard prepared. Continue in Video Studio.")
 
-# ---------- Gallery ----------
-elif page == "My Gallery":
-    header("My Gallery", "Your generated images in this session.")
-    if not st.session_state.gallery:
-        st.info("No images yet. Generate your first image in Image Generator.")
+elif page=="My Gallery":
+    header("My Gallery","Images created in this session.")
+    if not st.session_state.gallery:st.info("Your gallery is empty.")
     else:
-        st.write(f"**{len(st.session_state.gallery)} image(s) saved in this session**")
-        cols = st.columns(2)
-        for idx, img in enumerate(reversed(st.session_state.gallery)):
-            with cols[idx % 2]:
-                st.image(img, caption=f"Artwork {len(st.session_state.gallery)-idx}", use_container_width=True)
-                st.download_button("⬇️ Download", image_bytes(img),
-                                   file_name=f"cartoon-{len(st.session_state.gallery)-idx}.png",
-                                   mime="image/png", key=f"gallery_dl_{idx}", use_container_width=True)
-        if st.button("Clear gallery"):
-            st.session_state.gallery = []
-            st.rerun()
+        cols=st.columns(2)
+        for i,im in enumerate(reversed(st.session_state.gallery)):
+            with cols[i%2]:
+                st.image(im,use_container_width=True)
+                st.download_button("Download PNG",png_bytes(im),f"cartoon-{i+1}.png","image/png",key=f"dl{i}")
 
-# ---------- Settings ----------
-elif page == "Settings":
-    header("Settings & API Connection", "Manage the connection used by the image generator.")
-    st.markdown("### Cloudflare Workers AI")
-    account, token = cloudflare_credentials()
-    if account and token:
-        st.success("Both API settings are present in Streamlit Secrets.")
-        st.caption(f"Account ID detected: {account[:6]}…{account[-4:]}")
-    else:
-        st.warning("API credentials are not fully configured.")
-    st.markdown("Add these values in Streamlit Community Cloud → your app → Settings → Secrets:")
-    st.code('CLOUDFLARE_ACCOUNT_ID = "your_account_id"\nCLOUDFLARE_API_TOKEN = "your_api_token"', language="toml")
-    st.warning("Never paste your API token into chat or GitHub. If a token has been exposed, revoke it and create a new one.")
-    if st.button("🔌 Check API connection", type="primary"):
-        if not account or not token:
-            st.error("Missing Account ID or API Token in Secrets.")
-        else:
-            with st.spinner("Checking Cloudflare Workers AI access..."):
-                try:
-                    # A minimal real inference request also verifies that this model is available.
-                    test_img = call_cloudflare("A simple colorful red apple, clean studio background, cartoon illustration")
-                    st.session_state.api_status = "Connected"
-                    st.success("Connection works: Cloudflare returned a test image.")
-                    st.image(test_img, caption="API connection test", width=320)
-                except Exception as error:
-                    st.session_state.api_status = "Error"
-                    st.error(str(error))
-    st.divider()
-    st.markdown("### About this version")
-    st.write("This version generates still images and helps prepare characters and storyboards. It does not yet create or export a finished animated video.")
-
-st.sidebar.divider()
-st.sidebar.caption("AI Cartoon Studio PRO · Build 1.0")
+elif page=="Settings":
+    header("Settings & API","Check your Cloudflare connection.")
+    aid,token=creds()
+    if aid and token:st.success("Cloudflare credentials found in Streamlit Secrets.")
+    else:st.error("API credentials missing.")
+    st.code('CLOUDFLARE_ACCOUNT_ID = "your_account_id"\nCLOUDFLARE_API_TOKEN = "your_api_token"',language="toml")
+    st.warning("Never share your API token or put it in GitHub.")
+    if st.button("Check API connection"):
+        try:
+            with st.spinner("Testing API..."):im=gen_image("A simple red apple, clean cartoon illustration")
+            st.success("API connection works.");st.image(im,width=300)
+        except Exception as e:st.error(str(e))
