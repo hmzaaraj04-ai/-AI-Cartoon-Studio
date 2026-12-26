@@ -36,6 +36,117 @@ def font(size):
     try: return ImageFont.truetype(p,size)
     except: return ImageFont.load_default()
 
+HF_SPACE_BASE = "https://cbensimon-wan2-2-fp8da-aoti-preview2.hf.space"
+HF_NEGATIVE_PROMPT = (
+    "色调艳丽, 过曝, 静态, 细节模糊不清, 字幕, 风格, 作品, 画作, 画面, 静止, 整体发灰, "
+    "最差质量, 低质量, JPEG压缩残留, 丑陋的, 残缺的, 多余的手指, 画得不好的手部, "
+    "画得不好的脸部, 畸形的, 毁容的, 形态畸形的肢体, 手指融合, 静止不动的画面, "
+    "杂乱的背景, 三条腿, 背景人很多, 倒着走"
+)
+
+def animate_image_wan(image, prompt, duration=3.5, steps=6):
+    """Generate a short image-to-video clip through the public NiftyVid Wan 2.2 HF Space."""
+    image_bytes = png_bytes(image)
+    if len(image_bytes) > 8 * 1024 * 1024:
+        raise RuntimeError("الصورة كبيرة بزاف؛ جرّب صورة أصغر من 8MB.")
+    upload = requests.post(
+        f"{HF_SPACE_BASE}/gradio_api/upload",
+        files={"files": ("scene.png", image_bytes, "image/png")},
+        timeout=180,
+    )
+    if not upload.ok:
+        raise RuntimeError(f"فشل رفع الصورة إلى خدمة Wan 2.2 ({upload.status_code}). جرّب من جديد لاحقاً.")
+    paths = upload.json()
+    if not isinstance(paths, list) or not paths:
+        raise RuntimeError("خدمة Wan 2.2 رجّعت مسار صورة غير مفهوم.")
+    image_path = paths[0]
+    input_image = {
+        "path": image_path,
+        "url": f"{HF_SPACE_BASE}/gradio_api/file={image_path}",
+        "orig_name": "scene.png", "size": None, "mime_type": "image/png",
+        "meta": {"_type": "gradio.FileData"},
+    }
+    data = [
+        input_image, None, prompt.strip() or "smooth cinematic motion, subtle character movement",
+        max(1, min(12, int(steps))), HF_NEGATIVE_PROMPT,
+        max(0.5, min(4.5, float(duration))), 1, 1, 42, True, 6,
+        "UniPCMultistep", 3.0, 16, False, True,
+    ]
+    submit = requests.post(
+        f"{HF_SPACE_BASE}/gradio_api/call/generate_video",
+        json={"data": data}, timeout=180,
+    )
+    if not submit.ok:
+        raise RuntimeError(f"تعذر إرسال طلب التحريك ({submit.status_code}). قد تكون الخدمة مشغولة.")
+    event_id = submit.json().get("event_id")
+    if not event_id:
+        raise RuntimeError("خدمة التحريك لم ترجع رقم المهمة.")
+    result = requests.get(
+        f"{HF_SPACE_BASE}/gradio_api/call/generate_video/{event_id}",
+        headers={"Accept": "text/event-stream"}, stream=True, timeout=(30, 600),
+    )
+    if not result.ok:
+        raise RuntimeError(f"تعذر جلب نتيجة التحريك ({result.status_code}).")
+    event_name, data_lines = "message", []
+    payload = None
+    for raw_line in result.iter_lines(decode_unicode=True):
+        if raw_line is None: continue
+        line = raw_line.strip()
+        if not line:
+            if event_name == "complete" and data_lines:
+                import json
+                payload = json.loads("\n".join(data_lines))
+                break
+            if event_name == "error" and data_lines:
+                raise RuntimeError("Wan 2.2: " + " ".join(data_lines)[:500])
+            event_name, data_lines = "message", []
+            continue
+        if line.startswith("event:"): event_name = line[6:].strip()
+        elif line.startswith("data:"): data_lines.append(line[5:].strip())
+    if payload is None:
+        raise RuntimeError("انقطع الاتصال قبل ما يكمل الفيديو. جرّب مدة أقصر أو أعد المحاولة.")
+    first = payload[0] if isinstance(payload, list) and payload else None
+    if isinstance(first, dict): video_url = first.get("url") or (f"{HF_SPACE_BASE}/gradio_api/file={first['path']}" if first.get("path") else None)
+    elif isinstance(first, str): video_url = f"{HF_SPACE_BASE}/gradio_api/file={first}"
+    else: video_url = None
+    if not video_url: raise RuntimeError("اكتمل التوليد لكن رابط الفيديو غير موجود.")
+    video_response = requests.get(video_url, timeout=180)
+    video_response.raise_for_status()
+    return video_response.content
+
+def combine_animated_clips(clips, narration, lang, music_bytes):
+    ff = imageio_ffmpeg.get_ffmpeg_exe()
+    with tempfile.TemporaryDirectory() as td:
+        paths=[]
+        for i, clip in enumerate(clips):
+            cp=os.path.join(td, f"clip_{i:02d}.mp4")
+            with open(cp,"wb") as f: f.write(clip)
+            paths.append(cp)
+        list_path=os.path.join(td,"clips.txt")
+        with open(list_path,"w",encoding="utf-8") as f:
+            for cp in paths: f.write("file '"+cp.replace("'", "'\\''")+"'\n")
+        silent=os.path.join(td,"joined.mp4")
+        joined=subprocess.run([ff,"-y","-f","concat","-safe","0","-i",list_path,"-c","copy",silent],capture_output=True)
+        if joined.returncode:
+            raise RuntimeError("تعذر دمج المقاطع: "+joined.stderr.decode("utf-8","ignore")[-900:])
+        audio=None; mp=None
+        if narration.strip():
+            audio=os.path.join(td,"voice.mp3"); gTTS(text=narration,lang=lang).save(audio)
+        if music_bytes:
+            mp=os.path.join(td,"music.mp3")
+            with open(mp,"wb") as f: f.write(music_bytes)
+        if not audio and not mp:
+            with open(silent,"rb") as f: return f.read()
+        final=os.path.join(td,"final.mp4")
+        if audio and mp:
+            args=["-i",silent,"-i",audio,"-stream_loop","-1","-i",mp,"-filter_complex","[1:a]volume=1.0[v];[2:a]volume=0.12[m];[v][m]amix=inputs=2:duration=first[a]","-map","0:v","-map","[a]","-c:v","copy","-c:a","aac","-shortest",final]
+        elif audio:
+            args=["-i",silent,"-i",audio,"-map","0:v","-map","1:a","-c:v","copy","-c:a","aac","-shortest",final]
+        else:
+            args=["-i",silent,"-stream_loop","-1","-i",mp,"-map","0:v","-map","1:a","-c:v","copy","-c:a","aac","-shortest",final]
+        subprocess.run([ff,"-y"]+args,check=True,capture_output=True)
+        with open(final,"rb") as f: return f.read()
+
 def render_video(images,captions,narration,lang,music_bytes,seconds):
     W,H,FPS=720,1280,20
     ff=imageio_ffmpeg.get_ffmpeg_exe()
@@ -115,6 +226,7 @@ elif page=="Video Studio":
             st.session_state.scenes=[{"caption":f"Scene {i+1}","prompt":f"Professional vertical 2D cartoon illustration, scene {i+1} of {count}: {story}. Keep characters consistent, cinematic composition, detailed background, no text, vertical 9:16."} for i in range(count)]
             st.session_state.video=None; st.success("Scene plan created.")
     if st.session_state.scenes:
+        st.info("AI animation uses the public Wan 2.2 shared GPU (no API key). It is free but queued and may be temporarily unavailable. Start with 2 scenes; each animated clip is about 3.5 seconds.")
         st.markdown("### Generate an image for every scene")
         for i,s in enumerate(st.session_state.scenes):
             with st.expander(s["caption"],expanded=(i==0)):
@@ -124,8 +236,23 @@ elif page=="Video Studio":
                     with st.spinner("Generating scene..."):
                         try:s["image"]=gen_image(s["prompt"]);st.success("Image ready.")
                         except Exception as e:st.error(str(e))
-                if s.get("image"):st.image(s["image"],use_container_width=True)
+                if s.get("image"):
+                    st.image(s["image"],use_container_width=True)
+                    default_motion = "The character moves naturally, blinks, smiles and gestures gently. Smooth cinematic tracking camera, subtle background motion, stable face and clothing, fluid 2D cartoon animation, no cuts."
+                    s["motion_prompt"] = st.text_area("Motion and camera prompt", s.get("motion_prompt", default_motion), key=f"motion{i}", height=100)
+                    if st.button(f"🎞️ Animate scene {i+1} (Wan 2.2)", key=f"animate{i}"):
+                        with st.spinner("Wan 2.2 is generating this animated clip. The free GPU may queue for 1–3 minutes..."):
+                            try:
+                                s["clip"] = animate_image_wan(s["image"], s["motion_prompt"], duration=3.5, steps=6)
+                                st.success("Animated clip ready!")
+                            except Exception as e:
+                                st.error(f"Animation failed: {e}")
+                    if s.get("clip"):
+                        st.video(s["clip"])
+                        st.download_button("Download animated scene", s["clip"], f"scene-{i+1}.mp4", "video/mp4", key=f"clipdl{i}")
         ready=[s for s in st.session_state.scenes if s.get("image")]
+        animated=[s for s in st.session_state.scenes if s.get("clip")]
+        st.caption(f"{len(animated)} / {len(st.session_state.scenes)} scenes animated.")
         st.caption(f"{len(ready)} / {len(st.session_state.scenes)} scene images ready.")
         st.markdown("### Voice and music")
         narration=st.text_area("Narration text (optional)",placeholder="Write what the narrator should say...",height=90)
@@ -133,7 +260,16 @@ elif page=="Video Studio":
         lang={"Arabic":"ar","French":"fr","English":"en","Spanish":"es"}[language]
         music=st.file_uploader("Background music (optional MP3)",type=["mp3"])
         seconds=st.slider("Seconds per scene",2,7,4)
-        if st.button("🎬 Create MP4 video",type="primary",use_container_width=True):
+        if st.button("✨ Create FULLY ANIMATED MP4", type="primary", use_container_width=True):
+            if len(animated) != len(st.session_state.scenes):
+                st.warning("Animate every scene first. Each scene needs its own Wan 2.2 clip.")
+            else:
+                with st.spinner("Combining animated scenes and audio..."):
+                    try:
+                        st.session_state.video = combine_animated_clips([s["clip"] for s in st.session_state.scenes], narration, lang, music.getvalue() if music else None)
+                        st.success("Your fully animated video is ready!")
+                    except Exception as e: st.error(f"Animated video assembly failed: {e}")
+        if st.button("🎬 Create MP4 from still images (fallback)",type="secondary",use_container_width=True):
             if len(ready)<2:st.warning("Generate at least two scene images first.")
             else:
                 with st.spinner("Rendering video. Please wait..."):
